@@ -16,17 +16,17 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.multiplayer.ClientLevel;
-import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
-import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
@@ -36,26 +36,39 @@ import org.lwjgl.glfw.GLFW;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Random;
 
 public class AutoMineClientMod implements ClientModInitializer {
-    private static final double MINE_REACH_SQ = 4.5 * 4.5;
-    private static final int TUNNEL_LOOKAHEAD = 4;
+    private static final double MINE_REACH = 4.0;
+    private static final double MINE_REACH_SQ = MINE_REACH * MINE_REACH;
+    private static final int TUNNEL_LOOKAHEAD = 3;
+    private static final int MIN_TOOL_DURABILITY = 15;
 
+    private final Random random = new Random();
     private KeyMapping toggleAutoMineKey;
 
     private boolean autoMineEnabled = false;
     private boolean autoWalkEnabled = true;
     private boolean holdingMoveKeys = false;
+    private boolean holdingAttackKey = false;
+
     private BlockPos selPos1 = null;
     private BlockPos selPos2 = null;
     private int mineWidth = 1;
     private int mineHeight = 1;
+    private String blockFilter = null;
+
     private Direction tunnelDir = Direction.NORTH;
     private int tunnelBaseY = 0;
     private int tunnelCenterAxis = 0;
+
     private BlockPos currentMiningPos = null;
+    private Vec3 currentAimPoint = null;
     private BlockPos cachedWalkTarget = null;
     private int walkSearchCooldown = 0;
+    private int toolSwitchCooldown = 0;
+    private int stuckTicks = 0;
+    private Vec3 lastPlayerPos = Vec3.ZERO;
 
     @Override
     public void onInitializeClient() {
@@ -67,10 +80,12 @@ public class AutoMineClientMod implements ClientModInitializer {
         ));
 
         ClientSendMessageEvents.ALLOW_CHAT.register(this::onAllowChat);
-        ClientTickEvents.END_CLIENT_TICK.register(this::onEndClientTick);
+        ClientTickEvents.START_CLIENT_TICK.register(this::onStartClientTick);
         HudRenderCallback.EVENT.register(this::onHudRender);
         WorldRenderEvents.AFTER_TRANSLUCENT.register(this::onWorldRender);
     }
+
+    // ==================== LỆNH CHAT ====================
 
     private boolean onAllowChat(String rawMessage) {
         if (rawMessage == null) {
@@ -112,6 +127,7 @@ public class AutoMineClientMod implements ClientModInitializer {
                 reportSelectionSummary(player);
             }
             case "size", "mode" -> handleSizeCommand(player, parts);
+            case "filter" -> handleFilterCommand(player, parts);
             case "mine", "start" -> {
                 if (autoMineEnabled) {
                     stopAutoMine(client, true);
@@ -157,7 +173,7 @@ public class AutoMineClientMod implements ClientModInitializer {
                 selPos1 = null;
                 selPos2 = null;
                 cachedWalkTarget = null;
-                chat(player, "§e[AutoMine] §fĐã xóa vùng chọn. Sẽ đào theo kích thước §b" + mineWidth + "x" + mineHeight + "§f.");
+                chat(player, "§e[AutoMine] §fĐã xóa vùng chọn. Chuyển sang đào §b" + mineWidth + "x" + mineHeight + "§f.");
             }
             default -> chat(player, "§e[AutoMine] §fDùng: §a:sel 1§f, §a:sel 2§f hoặc §a:sel clear");
         }
@@ -166,7 +182,7 @@ public class AutoMineClientMod implements ClientModInitializer {
     private void handleSizeCommand(LocalPlayer player, String[] parts) {
         if (parts.length < 2) {
             chat(player, "§e[AutoMine] §fKích thước hiện tại: §b" + mineWidth + "x" + mineHeight
-                    + " §7(Dùng :size 1x1, :size 2x2, :size 3x3 hoặc :size 1x2)");
+                    + " §7(:size 1x1, 2x2, 3x3, 1x2)");
             return;
         }
 
@@ -176,9 +192,7 @@ public class AutoMineClientMod implements ClientModInitializer {
         try {
             if (arg.contains("x")) {
                 String[] wh = arg.split("x");
-                if (wh.length != 2) {
-                    throw new NumberFormatException();
-                }
+                if (wh.length != 2) throw new NumberFormatException();
                 w = Integer.parseInt(wh[0]);
                 h = Integer.parseInt(wh[1]);
             } else {
@@ -187,7 +201,7 @@ public class AutoMineClientMod implements ClientModInitializer {
                 h = n;
             }
         } catch (NumberFormatException e) {
-            chat(player, "§c[AutoMine] Sai cú pháp! Ví dụ: §e:size 1x1§c, §e:size 2x2§c, §e:size 3x3§c hoặc §e:size 1x2");
+            chat(player, "§c[AutoMine] Sai cú pháp! Ví dụ: §e:size 1x1§c, §e:size 2x2§c, §e:size 3x3");
             return;
         }
 
@@ -198,10 +212,17 @@ public class AutoMineClientMod implements ClientModInitializer {
 
         mineWidth = w;
         mineHeight = h;
-        chat(player, "§e[AutoMine] §fĐã chỉnh kích thước đào thành §b" + mineWidth + "x" + mineHeight + "§f.");
-        if (hasSelection()) {
-            chat(player, "§7(Đang có vùng :sel 1/2. Gõ §e:sel clear§7 nếu muốn đào hầm " + mineWidth + "x" + mineHeight + ")");
+        chat(player, "§e[AutoMine] §fĐã chỉnh kích thước thành §b" + mineWidth + "x" + mineHeight + "§f.");
+    }
+
+    private void handleFilterCommand(LocalPlayer player, String[] parts) {
+        if (parts.length < 2 || parts[1].equals("clear") || parts[1].equals("off") || parts[1].equals("all")) {
+            blockFilter = null;
+            chat(player, "§e[AutoMine] §fĐã tắt bộ lọc (đào tất cả block).");
+            return;
         }
+        blockFilter = parts[1];
+        chat(player, "§e[AutoMine] §fChỉ đào block có tên chứa: §b" + blockFilter);
     }
 
     private void reportSelectionSummary(LocalPlayer player) {
@@ -211,18 +232,17 @@ public class AutoMineClientMod implements ClientModInitializer {
             int dz = Math.abs(selPos2.getZ() - selPos1.getZ()) + 1;
             long total = (long) dx * dy * dz;
             chat(player, "§e[AutoMine] §fVùng chọn: §b" + dx + "x" + dy + "x" + dz
-                    + " §7(" + total + " ô) §f— Gõ §a:mine§f hoặc bấm §aM§f để đào.");
+                    + " §7(" + total + " ô) §f— Gõ §a:mine§f hoặc bấm §aM§f.");
         }
     }
 
     private void sendHelp(LocalPlayer player) {
-        chat(player, "§e=== Lệnh AutoMine ===");
-        chat(player, "§a:sel 1 §7/ §a:sel 2 §f— Chọn 2 góc vùng đào");
-        chat(player, "§a:sel clear §f— Xóa vùng chọn");
-        chat(player, "§a:size 1x1 §7| §a2x2 §7| §a3x3 §f— Đổi cỡ đào trước mặt");
+        chat(player, "§e=== AutoMine v2 (Legit) ===");
+        chat(player, "§a:sel 1 §7/ §a:sel 2 §7/ §a:sel clear §f— Chọn vùng đào");
+        chat(player, "§a:size 1x1 §7| §a2x2 §7| §a3x3 §f— Đổi cỡ hầm");
+        chat(player, "§a:filter <tên> §7/ §a:filter clear §f— Lọc block/quặng");
         chat(player, "§a:mine §7(hoặc phím M) §f— Bật/tắt tự đào");
-        chat(player, "§a:walk §f— Bật/tắt tự bước tới");
-        chat(player, "§a:stop §f— Dừng ngay");
+        chat(player, "§a:walk §f— Bật/tắt tự bước tới | §a:stop §f— Dừng ngay");
     }
 
     private void chat(LocalPlayer player, String msg) {
@@ -237,7 +257,9 @@ public class AutoMineClientMod implements ClientModInitializer {
         return selPos1 != null && selPos2 != null;
     }
 
-    private void onEndClientTick(Minecraft client) {
+    // ==================== VÒNG LẶP CHÍNH ====================
+
+    private void onStartClientTick(Minecraft client) {
         while (toggleAutoMineKey.consumeClick()) {
             if (autoMineEnabled) {
                 stopAutoMine(client, true);
@@ -259,11 +281,15 @@ public class AutoMineClientMod implements ClientModInitializer {
 
         autoMineEnabled = true;
         currentMiningPos = null;
+        currentAimPoint = null;
         cachedWalkTarget = null;
         walkSearchCooldown = 0;
+        toolSwitchCooldown = 0;
+        stuckTicks = 0;
+        lastPlayerPos = player.position();
 
         if (hasSelection()) {
-            chat(player, "§e[AutoMine] §aBẮT ĐẦU §fđào vùng chọn §b:sel 1 -> :sel 2§f.");
+            chat(player, "§e[AutoMine] §aBẮT ĐẦU §fđào vùng chọn (chế độ Legit).");
         } else {
             tunnelDir = player.getDirection();
             BlockPos feet = player.blockPosition();
@@ -279,7 +305,7 @@ public class AutoMineClientMod implements ClientModInitializer {
                 tunnelBaseY = feet.getY();
             }
 
-            chat(player, "§e[AutoMine] §aBẮT ĐẦU §fđào kích thước §b" + mineWidth + "x" + mineHeight
+            chat(player, "§e[AutoMine] §aBẮT ĐẦU §fđào §b" + mineWidth + "x" + mineHeight
                     + " §fhướng §b" + tunnelDir.getName().toUpperCase(Locale.ROOT) + "§f.");
         }
     }
@@ -288,12 +314,11 @@ public class AutoMineClientMod implements ClientModInitializer {
         boolean wasEnabled = autoMineEnabled;
         autoMineEnabled = false;
         currentMiningPos = null;
+        currentAimPoint = null;
         cachedWalkTarget = null;
         releaseMoveKeys(client);
+        releaseAttackKey(client);
 
-        if (client.gameMode != null) {
-            client.gameMode.stopDestroyBlock();
-        }
         if (notify && wasEnabled && client.player != null) {
             chat(client.player, "§e[AutoMine] §cĐÃ DỪNG.");
         }
@@ -307,33 +332,44 @@ public class AutoMineClientMod implements ClientModInitializer {
         }
     }
 
+    private void releaseAttackKey(Minecraft client) {
+        if (holdingAttackKey) {
+            client.options.keyAttack.setDown(false);
+            holdingAttackKey = false;
+        }
+    }
+
     private void tickAutoMine(Minecraft client) {
         LocalPlayer player = client.player;
         ClientLevel level = client.level;
-        MultiPlayerGameMode gameMode = client.gameMode;
-        if (player == null || level == null || gameMode == null || !player.isAlive()) {
+        if (player == null || level == null || !player.isAlive()) {
             stopAutoMine(client, false);
             return;
         }
 
+        // Dừng tạm khi người chơi mở túi đồ / chat / menu
         if (client.screen != null) {
             releaseMoveKeys(client);
+            releaseAttackKey(client);
+            return;
+        }
+
+        if (toolSwitchCooldown > 0) {
+            toolSwitchCooldown--;
+            releaseAttackKey(client);
             return;
         }
 
         if (hasSelection()) {
-            tickSelectionMine(client, player, level, gameMode);
+            tickSelectionMine(client, player, level);
         } else {
-            tickTunnelMine(client, player, level, gameMode);
+            tickTunnelMine(client, player, level);
         }
     }
 
-    private void tickSelectionMine(
-            Minecraft client,
-            LocalPlayer player,
-            ClientLevel level,
-            MultiPlayerGameMode gameMode
-    ) {
+    // ==================== CHẾ ĐỘ VÙNG CHỌN (:sel 1 / :sel 2) ====================
+
+    private void tickSelectionMine(Minecraft client, LocalPlayer player, ClientLevel level) {
         int minX = Math.min(selPos1.getX(), selPos2.getX());
         int minY = Math.min(selPos1.getY(), selPos2.getY());
         int minZ = Math.min(selPos1.getZ(), selPos2.getZ());
@@ -341,30 +377,38 @@ public class AutoMineClientMod implements ClientModInitializer {
         int maxY = Math.max(selPos1.getY(), selPos2.getY());
         int maxZ = Math.max(selPos1.getZ(), selPos2.getZ());
 
-        BlockPos target = null;
-        if (currentMiningPos != null
-                && isInside(currentMiningPos, minX, minY, minZ, maxX, maxY, maxZ)
-                && isMineable(level, currentMiningPos)
-                && isWithinMineReach(player, currentMiningPos)) {
-            target = currentMiningPos;
+        // 1. Giữ nguyên block đang đào nếu vẫn nhìn thấy trực tiếp và hợp lệ
+        if (currentMiningPos != null) {
+            Vec3 vis = null;
+            if (isInside(currentMiningPos, minX, minY, minZ, maxX, maxY, maxZ)
+                    && isTargetMineable(level, currentMiningPos)) {
+                vis = findVisibleAimPoint(level, player, currentMiningPos);
+            }
+            if (vis != null) {
+                currentAimPoint = vis;
+                releaseMoveKeys(client);
+                cachedWalkTarget = null;
+                aimAndMineLegit(client, player, level, currentMiningPos, currentAimPoint);
+                return;
+            }
+            currentMiningPos = null;
+            currentAimPoint = null;
+            releaseAttackKey(client);
         }
 
-        if (target == null) {
-            target = findSelectionTargetInReach(player, level, minX, minY, minZ, maxX, maxY, maxZ);
-        }
-
-        if (target != null) {
+        // 2. Tìm block nhìn thấy được trong tầm với (ưu tiên gần nhất, không bị che khuất)
+        TargetCandidate candidate = findBestVisibleInSelection(player, level, minX, minY, minZ, maxX, maxY, maxZ);
+        if (candidate != null) {
+            currentMiningPos = candidate.pos;
+            currentAimPoint = candidate.aimPoint;
             releaseMoveKeys(client);
             cachedWalkTarget = null;
-            mineTargetBlock(player, level, gameMode, target);
+            aimAndMineLegit(client, player, level, currentMiningPos, currentAimPoint);
             return;
         }
 
-        if (currentMiningPos != null) {
-            currentMiningPos = null;
-            gameMode.stopDestroyBlock();
-        }
-
+        // 3. Hết block trong tầm với -> di chuyển tới block gần nhất còn lại
+        releaseAttackKey(client);
         if (!autoWalkEnabled) {
             releaseMoveKeys(client);
             return;
@@ -372,13 +416,13 @@ public class AutoMineClientMod implements ClientModInitializer {
 
         if (cachedWalkTarget == null
                 || !isInside(cachedWalkTarget, minX, minY, minZ, maxX, maxY, maxZ)
-                || !isMineable(level, cachedWalkTarget)) {
+                || !isTargetMineable(level, cachedWalkTarget)) {
             if (walkSearchCooldown > 0) {
                 walkSearchCooldown--;
                 return;
             }
             cachedWalkTarget = findNearestSelectionBlock(player, level, minX, minY, minZ, maxX, maxY, maxZ);
-            walkSearchCooldown = 5;
+            walkSearchCooldown = 6;
         }
 
         if (cachedWalkTarget == null) {
@@ -387,65 +431,82 @@ public class AutoMineClientMod implements ClientModInitializer {
             return;
         }
 
-        walkToward(client, player, level, cachedWalkTarget);
+        // Kiểm tra nếu có tường nằm TRONG vùng chọn chặn ngay trước mặt thì đào mở đường
+        BlockPos obstacle = findBlockingObstacle(player, level, cachedWalkTarget);
+        if (obstacle != null && isInside(obstacle, minX, minY, minZ, maxX, maxY, maxZ)
+                && isMineableBasic(level, obstacle)) {
+            Vec3 vis = findVisibleAimPoint(level, player, obstacle);
+            if (vis != null) {
+                currentMiningPos = obstacle;
+                currentAimPoint = vis;
+                releaseMoveKeys(client);
+                aimAndMineLegit(client, player, level, currentMiningPos, currentAimPoint);
+                return;
+            }
+        }
+
+        walkTowardLegit(client, player, level, cachedWalkTarget);
     }
 
-    private void tickTunnelMine(
-            Minecraft client,
-            LocalPlayer player,
-            ClientLevel level,
-            MultiPlayerGameMode gameMode
-    ) {
+    // ==================== CHẾ ĐỘ ĐÀO HẦM (1x1 / 2x2 / 3x3) ====================
+
+    private void tickTunnelMine(Minecraft client, LocalPlayer player, ClientLevel level) {
         BlockPos feet = player.blockPosition();
         Direction right = tunnelDir.getClockWise();
         int startOffset = -(mineWidth - 1) / 2;
 
-        BlockPos target = null;
-        if (currentMiningPos != null
-                && isMineable(level, currentMiningPos)
-                && isWithinMineReach(player, currentMiningPos)) {
-            target = currentMiningPos;
+        // 1. Giữ nguyên mục tiêu đang đào nếu vẫn nhìn thấy trực tiếp
+        if (currentMiningPos != null) {
+            Vec3 vis = isTargetMineable(level, currentMiningPos)
+                    ? findVisibleAimPoint(level, player, currentMiningPos)
+                    : null;
+            if (vis != null) {
+                currentAimPoint = vis;
+                releaseMoveKeys(client);
+                aimAndMineLegit(client, player, level, currentMiningPos, currentAimPoint);
+                return;
+            }
+            currentMiningPos = null;
+            currentAimPoint = null;
+            releaseAttackKey(client);
         }
 
-        if (target == null) {
-            BlockPos anchor = getTunnelAnchor(feet);
-            outer:
-            for (int dist = 0; dist <= TUNNEL_LOOKAHEAD; dist++) {
-                for (int yOff = mineHeight - 1; yOff >= 0; yOff--) {
-                    for (int w = 0; w < mineWidth; w++) {
-                        int lat = startOffset + w;
-                        BlockPos pos = anchor
-                                .relative(tunnelDir, dist)
-                                .relative(right, lat)
-                                .offset(0, yOff, 0);
+        // 2. Quét từng lớp phía trước từ gần ra xa (chỉ lấy block nhìn thấy trực tiếp -> không đào xuyên tường)
+        BlockPos anchor = getTunnelAnchor(feet);
+        for (int dist = 0; dist <= TUNNEL_LOOKAHEAD; dist++) {
+            for (int yOff = mineHeight - 1; yOff >= 0; yOff--) {
+                for (int w = 0; w < mineWidth; w++) {
+                    int lat = startOffset + w;
+                    BlockPos pos = anchor
+                            .relative(tunnelDir, dist)
+                            .relative(right, lat)
+                            .offset(0, yOff, 0);
 
-                        if (isMineable(level, pos) && isWithinMineReach(player, pos)) {
-                            target = pos;
-                            break outer;
-                        }
+                    if (!isTargetMineable(level, pos)) {
+                        continue;
+                    }
+                    Vec3 vis = findVisibleAimPoint(level, player, pos);
+                    if (vis != null) {
+                        currentMiningPos = pos;
+                        currentAimPoint = vis;
+                        releaseMoveKeys(client);
+                        aimAndMineLegit(client, player, level, currentMiningPos, currentAimPoint);
+                        return;
                     }
                 }
             }
         }
 
-        if (target != null) {
-            releaseMoveKeys(client);
-            mineTargetBlock(player, level, gameMode, target);
-            return;
-        }
+        releaseAttackKey(client);
 
-        if (currentMiningPos != null) {
-            currentMiningPos = null;
-            gameMode.stopDestroyBlock();
-        }
-
+        // Chiều cao < 2 (1x1) không thể bước qua nên đứng yên chờ block mới
         if (!autoWalkEnabled || mineHeight < 2) {
             releaseMoveKeys(client);
             return;
         }
 
         BlockPos nextStep = getTunnelAnchor(feet).relative(tunnelDir, 2);
-        walkToward(client, player, level, nextStep);
+        walkTowardLegit(client, player, level, nextStep);
     }
 
     private BlockPos getTunnelAnchor(BlockPos feet) {
@@ -456,22 +517,266 @@ public class AutoMineClientMod implements ClientModInitializer {
         }
     }
 
-    private BlockPos findSelectionTargetInReach(
+    // ==================== CƠ CHẾ XOAY ĐẦU GCD + ĐÀO CHUẨN LEGIT ====================
+
+    private void aimAndMineLegit(
+            Minecraft client,
+            LocalPlayer player,
+            ClientLevel level,
+            BlockPos target,
+            Vec3 aimPoint
+    ) {
+        BlockState state = level.getBlockState(target);
+
+        // 1. Chọn công cụ tốt nhất nhưng vẫn bảo vệ độ bền
+        ToolChoice choice = selectBestSafeTool(player, state);
+        if (choice == ToolChoice.ABORT_LOW_DURABILITY) {
+            chat(player, "§c[AutoMine] Cúp/dụng cụ sắp hỏng (≤ " + MIN_TOOL_DURABILITY + " độ bền) — đã tự dừng để bảo vệ!");
+            stopAutoMine(client, false);
+            return;
+        }
+        if (choice == ToolChoice.SWITCHED) {
+            releaseAttackKey(client);
+            toolSwitchCooldown = 2; // Đợi 2 tick sau khi đổi tay rồi mới đập
+            return;
+        }
+
+        // 2. Xoay đầu mượt theo tốc độ tay người + chuẩn GCD độ nhạy chuột
+        rotateSmoothlyToward(client, player, aimPoint);
+
+        // 3. Chỉ giữ chuột trái khi tâm chữ thập của game thực sự đang trỏ đúng block mục tiêu
+        if (client.hitResult instanceof BlockHitResult bhr
+                && bhr.getType() == HitResult.Type.BLOCK
+                && bhr.getBlockPos().equals(target)) {
+            client.options.keyAttack.setDown(true);
+            holdingAttackKey = true;
+        } else {
+            releaseAttackKey(client);
+        }
+    }
+
+    private void rotateSmoothlyToward(Minecraft client, LocalPlayer player, Vec3 target) {
+        Vec3 eye = player.getEyePosition();
+        double dx = target.x - eye.x;
+        double dy = target.y - eye.y;
+        double dz = target.z - eye.z;
+        double horiz = Math.sqrt(dx * dx + dz * dz);
+
+        float targetYaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+        float targetPitch = (float) Mth.clamp(-Math.toDegrees(Math.atan2(dy, horiz)), -89.5, 89.5);
+
+        float diffYaw = Mth.wrapDegrees(targetYaw - player.getYRot());
+        float diffPitch = targetPitch - player.getXRot();
+
+        // Tốc độ xoay giới hạn tự nhiên (14–22 độ/tick)
+        float maxStep = 14.0f + random.nextFloat() * 8.0f;
+        float stepYaw = Mth.clamp(diffYaw, -maxStep, maxStep);
+        float stepPitch = Mth.clamp(diffPitch, -maxStep, maxStep);
+
+        // Lượng tử hóa theo đúng GCD (Mouse Sensitivity) để qua kiểm tra Aim/Rotation
+        double sens = client.options.sensitivity().get() * 0.6 + 0.2;
+        double gcd = sens * sens * sens * 1.2;
+        if (gcd > 1.0e-5) {
+            stepYaw = (float) (Math.round(stepYaw / gcd) * gcd);
+            stepPitch = (float) (Math.round(stepPitch / gcd) * gcd);
+        }
+
+        player.setYRot(player.getYRot() + stepYaw);
+        player.setXRot(Mth.clamp(player.getXRot() + stepPitch, -90.0f, 90.0f));
+    }
+
+    /**
+     * Bắn tia nhìn kiểm tra xem có điểm nào trên block nhìn thấy trực tiếp không (chống GhostHand / đào xuyên tường).
+     */
+    private Vec3 findVisibleAimPoint(ClientLevel level, LocalPlayer player, BlockPos pos) {
+        Vec3 eye = player.getEyePosition();
+        double cx = pos.getX() + 0.5;
+        double cy = pos.getY() + 0.5;
+        double cz = pos.getZ() + 0.5;
+
+        if (eye.distanceToSqr(cx, cy, cz) > (MINE_REACH + 0.9) * (MINE_REACH + 0.9)) {
+            return null;
+        }
+
+        // Thử tâm khối trước, sau đó thử 6 mặt lệch nhẹ vào trong để không bị trượt mép
+        Vec3[] candidates = new Vec3[] {
+                new Vec3(cx, cy, cz),
+                new Vec3(cx, pos.getY() + 0.85, cz),
+                new Vec3(cx, pos.getY() + 0.15, cz),
+                new Vec3(pos.getX() + 0.85, cy, cz),
+                new Vec3(pos.getX() + 0.15, cy, cz),
+                new Vec3(cx, cy, pos.getZ() + 0.85),
+                new Vec3(cx, cy, pos.getZ() + 0.15)
+        };
+
+        for (Vec3 pt : candidates) {
+            BlockHitResult hit = level.clip(new ClipContext(
+                    eye, pt, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player
+            ));
+            if (hit.getType() == HitResult.Type.BLOCK
+                    && hit.getBlockPos().equals(pos)
+                    && eye.distanceToSqr(hit.getLocation()) <= MINE_REACH_SQ) {
+                return pt;
+            }
+        }
+        return null;
+    }
+
+    // ==================== DI CHUYỂN AN TOÀN ====================
+
+    private void walkTowardLegit(Minecraft client, LocalPlayer player, ClientLevel level, BlockPos target) {
+        double dx = (target.getX() + 0.5) - player.getX();
+        double dz = (target.getZ() + 0.5) - player.getZ();
+        if (dx * dx + dz * dz < 0.36) {
+            releaseMoveKeys(client);
+            return;
+        }
+
+        // Xoay hướng nhìn mượt về phía mục tiêu
+        Vec3 walkLook = new Vec3(target.getX() + 0.5, player.getEyeY(), target.getZ() + 0.5);
+        rotateSmoothlyToward(client, player, walkLook);
+
+        Direction moveDir = player.getDirection();
+        BlockPos frontFeet = player.blockPosition().relative(moveDir);
+
+        // Chặn dung nham phía trước
+        if (isLava(level, frontFeet) || isLava(level, frontFeet.above()) || isLava(level, frontFeet.below())) {
+            chat(player, "§c[AutoMine] Phát hiện dung nham phía trước — đã tự dừng!");
+            stopAutoMine(client, false);
+            return;
+        }
+
+        // Chặn hố sâu >= 3 ô phía trước
+        if (isPassable(level, frontFeet)
+                && isPassable(level, frontFeet.below())
+                && isPassable(level, frontFeet.below(2))
+                && isPassable(level, frontFeet.below(3))) {
+            chat(player, "§c[AutoMine] Phát hiện hố sâu phía trước — đã tự dừng!");
+            stopAutoMine(client, false);
+            return;
+        }
+
+        // Phát hiện bị kẹt quá lâu (~1.5 giây không nhúc nhích) -> bỏ qua target hiện tại để tìm lại
+        if (player.position().distanceToSqr(lastPlayerPos) < 0.0004) {
+            stuckTicks++;
+            if (stuckTicks > 30) {
+                stuckTicks = 0;
+                cachedWalkTarget = null;
+                releaseMoveKeys(client);
+                return;
+            }
+        } else {
+            stuckTicks = 0;
+        }
+        lastPlayerPos = player.position();
+
+        client.options.keyUp.setDown(true);
+        boolean needJump = !isPassable(level, frontFeet) && isPassable(level, frontFeet.above());
+        client.options.keyJump.setDown(needJump);
+        holdingMoveKeys = true;
+    }
+
+    private BlockPos findBlockingObstacle(LocalPlayer player, ClientLevel level, BlockPos target) {
+        double dx = (target.getX() + 0.5) - player.getX();
+        double dz = (target.getZ() + 0.5) - player.getZ();
+        Direction dir = Math.abs(dx) >= Math.abs(dz)
+                ? (dx >= 0 ? Direction.EAST : Direction.WEST)
+                : (dz >= 0 ? Direction.SOUTH : Direction.NORTH);
+
+        BlockPos frontFeet = player.blockPosition().relative(dir);
+        BlockPos frontHead = frontFeet.above();
+        if (!isPassable(level, frontHead)) {
+            return frontHead;
+        }
+        if (!isPassable(level, frontFeet) && !isPassable(level, frontHead.above())) {
+            return frontFeet;
+        }
+        return null;
+    }
+
+    // ==================== CHỌN CÔNG CỤ & BẢO VỆ ĐỘ BỀN ====================
+
+    private enum ToolChoice {
+        KEPT,
+        SWITCHED,
+        ABORT_LOW_DURABILITY
+    }
+
+    private ToolChoice selectBestSafeTool(LocalPlayer player, BlockState targetState) {
+        int currentSlot = player.getInventory().selected;
+        int bestSlot = -1;
+        float bestScore = -1.0f;
+        boolean foundDamagedCorrectTool = false;
+
+        for (int slot = 0; slot < 9; slot++) {
+            ItemStack stack = player.getInventory().getItem(slot);
+            if (!isToolSafe(stack)) {
+                if (stack.isCorrectToolForDrops(targetState)) {
+                    foundDamagedCorrectTool = true;
+                }
+                continue;
+            }
+            float score = getToolScore(stack, targetState);
+            if (score > bestScore) {
+                bestScore = score;
+                bestSlot = slot;
+            }
+        }
+
+        // Nếu block bắt buộc cần dụng cụ mà trên hotbar chỉ còn dụng cụ sắp hỏng -> dừng bảo vệ
+        if (foundDamagedCorrectTool && targetState.requiresCorrectToolForDrops()) {
+            ItemStack chosen = (bestSlot != -1) ? player.getInventory().getItem(bestSlot) : ItemStack.EMPTY;
+            if (!chosen.isCorrectToolForDrops(targetState)) {
+                return ToolChoice.ABORT_LOW_DURABILITY;
+            }
+        }
+
+        if (bestSlot == -1) {
+            return ToolChoice.ABORT_LOW_DURABILITY;
+        }
+
+        if (bestSlot != currentSlot) {
+            player.getInventory().selected = bestSlot;
+            return ToolChoice.SWITCHED;
+        }
+        return ToolChoice.KEPT;
+    }
+
+    private boolean isToolSafe(ItemStack stack) {
+        if (stack.isEmpty() || !stack.isDamageableItem()) {
+            return true;
+        }
+        return (stack.getMaxDamage() - stack.getDamageValue()) > MIN_TOOL_DURABILITY;
+    }
+
+    private float getToolScore(ItemStack stack, BlockState state) {
+        float speed = stack.getDestroySpeed(state);
+        if (stack.isCorrectToolForDrops(state)) {
+            speed += 5.0f;
+        }
+        return speed;
+    }
+
+    // ==================== TÌM KIẾM BLOCK ====================
+
+    private record TargetCandidate(BlockPos pos, Vec3 aimPoint) {}
+
+    private TargetCandidate findBestVisibleInSelection(
             LocalPlayer player,
             ClientLevel level,
             int minX, int minY, int minZ,
             int maxX, int maxY, int maxZ
     ) {
         BlockPos feet = player.blockPosition();
-        int sx1 = Math.max(minX, feet.getX() - 5);
-        int sx2 = Math.min(maxX, feet.getX() + 5);
-        int sy1 = Math.max(minY, feet.getY() - 4);
-        int sy2 = Math.min(maxY, feet.getY() + 6);
-        int sz1 = Math.max(minZ, feet.getZ() - 5);
-        int sz2 = Math.min(maxZ, feet.getZ() + 5);
+        int sx1 = Math.max(minX, feet.getX() - 4);
+        int sx2 = Math.min(maxX, feet.getX() + 4);
+        int sy1 = Math.max(minY, feet.getY() - 3);
+        int sy2 = Math.min(maxY, feet.getY() + 5);
+        int sz1 = Math.max(minZ, feet.getZ() - 4);
+        int sz2 = Math.min(maxZ, feet.getZ() + 4);
 
-        Vec3 eyePos = player.getEyePosition();
-        BlockPos best = null;
+        Vec3 eye = player.getEyePosition();
+        TargetCandidate best = null;
         double bestDistSq = Double.MAX_VALUE;
         int bestY = Integer.MIN_VALUE;
 
@@ -482,16 +787,17 @@ public class AutoMineClientMod implements ClientModInitializer {
             for (int x = sx1; x <= sx2; x++) {
                 for (int z = sz1; z <= sz2; z++) {
                     BlockPos pos = new BlockPos(x, y, z);
-                    double distSq = eyePos.distanceToSqr(x + 0.5, y + 0.5, z + 0.5);
-                    if (distSq > MINE_REACH_SQ) {
+                    if (!isTargetMineable(level, pos)) {
                         continue;
                     }
-                    if (!isMineable(level, pos)) {
+                    Vec3 vis = findVisibleAimPoint(level, player, pos);
+                    if (vis == null) {
                         continue;
                     }
-                    if (distSq < bestDistSq) {
-                        bestDistSq = distSq;
-                        best = pos;
+                    double d = eye.distanceToSqr(vis);
+                    if (d < bestDistSq) {
+                        bestDistSq = d;
+                        best = new TargetCandidate(pos, vis);
                         bestY = y;
                     }
                 }
@@ -509,8 +815,8 @@ public class AutoMineClientMod implements ClientModInitializer {
         BlockPos feet = player.blockPosition();
         int sx1 = Math.max(minX, feet.getX() - 24);
         int sx2 = Math.min(maxX, feet.getX() + 24);
-        int sy1 = Math.max(minY, feet.getY() - 12);
-        int sy2 = Math.min(maxY, feet.getY() + 12);
+        int sy1 = Math.max(minY, feet.getY() - 10);
+        int sy2 = Math.min(maxY, feet.getY() + 10);
         int sz1 = Math.max(minZ, feet.getZ() - 24);
         int sz2 = Math.min(maxZ, feet.getZ() + 24);
 
@@ -521,7 +827,7 @@ public class AutoMineClientMod implements ClientModInitializer {
             for (int x = sx1; x <= sx2; x++) {
                 for (int z = sz1; z <= sz2; z++) {
                     BlockPos pos = new BlockPos(x, y, z);
-                    if (!isMineable(level, pos)) {
+                    if (!isTargetMineable(level, pos)) {
                         continue;
                     }
                     double d = feet.distSqr(pos);
@@ -535,115 +841,21 @@ public class AutoMineClientMod implements ClientModInitializer {
         return best;
     }
 
-    private void mineTargetBlock(
-            LocalPlayer player,
-            ClientLevel level,
-            MultiPlayerGameMode gameMode,
-            BlockPos target
-    ) {
-        BlockState state = level.getBlockState(target);
-        selectBestTool(player, state);
-
-        lookAt(player, Vec3.atCenterOf(target));
-
-        Direction face = getBestMiningFace(player.getEyePosition(), target);
-        if (!target.equals(currentMiningPos)) {
-            gameMode.startDestroyBlock(target, face);
-            currentMiningPos = target;
-        } else {
-            gameMode.continueDestroyBlock(target, face);
+    private boolean isTargetMineable(ClientLevel level, BlockPos pos) {
+        if (!isMineableBasic(level, pos)) {
+            return false;
         }
-        player.swing(InteractionHand.MAIN_HAND);
-    }
-
-    private void walkToward(Minecraft client, LocalPlayer player, ClientLevel level, BlockPos target) {
-        double dx = (target.getX() + 0.5) - player.getX();
-        double dz = (target.getZ() + 0.5) - player.getZ();
-        double horizSq = dx * dx + dz * dz;
-
-        if (horizSq < 0.25) {
-            releaseMoveKeys(client);
-            return;
+        if (hasAdjacentLava(level, pos)) {
+            return false;
         }
-
-        float yaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
-        player.setYRot(yaw);
-        player.setXRot(0.0f);
-
-        Direction moveDir = player.getDirection();
-        BlockPos frontFeet = player.blockPosition().relative(moveDir);
-        if (isLava(level, frontFeet) || isLava(level, frontFeet.above()) || isLava(level, frontFeet.below())) {
-            chat(player, "§c[AutoMine] Phát hiện dung nham phía trước — đã tự dừng!");
-            stopAutoMine(client, false);
-            return;
+        if (blockFilter != null) {
+            String path = BuiltInRegistries.BLOCK.getKey(level.getBlockState(pos).getBlock()).getPath();
+            return path.contains(blockFilter);
         }
-
-        client.options.keyUp.setDown(true);
-        boolean needJump = !level.getBlockState(frontFeet).getCollisionShape(level, frontFeet).isEmpty()
-                && level.getBlockState(frontFeet.above()).getCollisionShape(level, frontFeet.above()).isEmpty();
-        client.options.keyJump.setDown(needJump);
-        holdingMoveKeys = true;
+        return true;
     }
 
-    private boolean isLava(ClientLevel level, BlockPos pos) {
-        return level.getBlockState(pos).getFluidState().is(FluidTags.LAVA);
-    }
-
-    private void selectBestTool(LocalPlayer player, BlockState targetState) {
-        int bestSlot = player.getInventory().selected;
-        float bestScore = getToolScore(player.getInventory().getItem(bestSlot), targetState);
-
-        for (int slot = 0; slot < 9; slot++) {
-            ItemStack stack = player.getInventory().getItem(slot);
-            if (stack.isEmpty()) continue;
-            float score = getToolScore(stack, targetState);
-            if (score > bestScore) {
-                bestScore = score;
-                bestSlot = slot;
-            }
-        }
-        player.getInventory().selected = bestSlot;
-    }
-
-    private float getToolScore(ItemStack stack, BlockState state) {
-        float speed = stack.getDestroySpeed(state);
-        if (stack.isCorrectToolForDrops(state)) {
-            speed += 5.0f;
-        }
-        return speed;
-    }
-
-    private void lookAt(LocalPlayer player, Vec3 target) {
-        Vec3 eye = player.getEyePosition();
-        double dx = target.x - eye.x;
-        double dy = target.y - eye.y;
-        double dz = target.z - eye.z;
-        double horiz = Math.sqrt(dx * dx + dz * dz);
-
-        float yaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
-        float pitch = (float) (-Math.toDegrees(Math.atan2(dy, horiz)));
-
-        player.setYRot(yaw);
-        player.setXRot(Mth.clamp(pitch, -90.0f, 90.0f));
-    }
-
-    private Direction getBestMiningFace(Vec3 eyePos, BlockPos pos) {
-        double dx = eyePos.x - (pos.getX() + 0.5);
-        double dy = eyePos.y - (pos.getY() + 0.5);
-        double dz = eyePos.z - (pos.getZ() + 0.5);
-        double ax = Math.abs(dx);
-        double ay = Math.abs(dy);
-        double az = Math.abs(dz);
-        if (ay >= ax && ay >= az) {
-            return dy >= 0 ? Direction.UP : Direction.DOWN;
-        } else if (ax >= az) {
-            return dx >= 0 ? Direction.EAST : Direction.WEST;
-        } else {
-            return dz >= 0 ? Direction.SOUTH : Direction.NORTH;
-        }
-    }
-
-    private boolean isMineable(ClientLevel level, BlockPos pos) {
+    private boolean isMineableBasic(ClientLevel level, BlockPos pos) {
         BlockState state = level.getBlockState(pos);
         if (state.isAir() || !state.getFluidState().isEmpty()) {
             return false;
@@ -651,12 +863,22 @@ public class AutoMineClientMod implements ClientModInitializer {
         return state.getDestroySpeed(level, pos) >= 0.0f;
     }
 
-    private boolean isWithinMineReach(LocalPlayer player, BlockPos pos) {
-        return player.getEyePosition().distanceToSqr(
-                pos.getX() + 0.5,
-                pos.getY() + 0.5,
-                pos.getZ() + 0.5
-        ) <= MINE_REACH_SQ;
+    private boolean hasAdjacentLava(ClientLevel level, BlockPos pos) {
+        for (Direction dir : Direction.values()) {
+            if (dir == Direction.DOWN) continue;
+            if (isLava(level, pos.relative(dir))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isLava(ClientLevel level, BlockPos pos) {
+        return level.getBlockState(pos).getFluidState().is(FluidTags.LAVA);
+    }
+
+    private boolean isPassable(ClientLevel level, BlockPos pos) {
+        return level.getBlockState(pos).getCollisionShape(level, pos).isEmpty();
     }
 
     private boolean isInside(BlockPos pos, int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
@@ -664,6 +886,8 @@ public class AutoMineClientMod implements ClientModInitializer {
                 && pos.getY() >= minY && pos.getY() <= maxY
                 && pos.getZ() >= minZ && pos.getZ() <= maxZ;
     }
+
+    // ==================== VẼ KHUNG 3D & HUD ====================
 
     private void onWorldRender(WorldRenderContext context) {
         Minecraft client = Minecraft.getInstance();
@@ -792,7 +1016,7 @@ public class AutoMineClientMod implements ClientModInitializer {
             return;
         }
 
-        if (!autoMineEnabled && selPos1 == null && selPos2 == null) {
+        if (!autoMineEnabled && selPos1 == null && selPos2 == null && blockFilter == null) {
             return;
         }
 
@@ -800,7 +1024,7 @@ public class AutoMineClientMod implements ClientModInitializer {
         List<Integer> colors = new ArrayList<>();
 
         String modeText = hasSelection() ? "SEL" : (mineWidth + "x" + mineHeight);
-        lines.add("AutoMine [M]: " + (autoMineEnabled ? "ON" : "OFF") + " (" + modeText + ")");
+        lines.add("AutoMine v2 [M]: " + (autoMineEnabled ? "ON" : "OFF") + " (" + modeText + ")");
         colors.add(autoMineEnabled ? 0xFFFFFF55 : 0xFFAAAAAA);
 
         if (hasSelection()) {
@@ -809,6 +1033,11 @@ public class AutoMineClientMod implements ClientModInitializer {
             int dz = Math.abs(selPos2.getZ() - selPos1.getZ()) + 1;
             lines.add("Region: " + dx + "x" + dy + "x" + dz + " | Walk: " + (autoWalkEnabled ? "ON" : "OFF"));
             colors.add(0xFF55FF55);
+        }
+
+        if (blockFilter != null) {
+            lines.add("Filter: " + blockFilter);
+            colors.add(0xFF55FFFF);
         }
 
         Font font = client.font;
